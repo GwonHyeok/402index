@@ -284,6 +284,17 @@ function calculateP50(serviceId) {
 }
 
 /**
+ * A disabled Vercel deployment answers every path with Vercel's own HTTP 402 and
+ * `x-vercel-error: DEPLOYMENT_DISABLED` (no payment terms). Treat that as a failed
+ * check, not as an active paywall. Returns an error message or null.
+ */
+export function hostingErrorFor(res) {
+  const vercelError = res?.headers?.get?.('x-vercel-error')
+  if (res?.status === 402 && vercelError) return `hosting disabled (x-vercel-error: ${vercelError})`
+  return null
+}
+
+/**
  * Perform the HTTP check.
  * For GET (default): HEAD → fallback GET.
  * For POST: sends POST with empty JSON body (L402 middleware fires before body validation).
@@ -315,6 +326,8 @@ export async function performHttpCheck(url, httpMethod = 'GET', probeBody = '{}'
         signal: AbortSignal.timeout(TIMEOUT_MS),
         redirect: 'manual',
       })
+      const postHostingError = hostingErrorFor(postRes)
+      if (postHostingError) return { ...empty, httpStatus: postRes.status, responseTimeMs: Date.now() - startPost, errorMessage: postHostingError }
       return {
         httpStatus: postRes.status,
         responseTimeMs: Date.now() - startPost,
@@ -334,6 +347,8 @@ export async function performHttpCheck(url, httpMethod = 'GET', probeBody = '{}'
     })
     let httpStatus = headRes.status
     let responseTimeMs = Date.now() - startHead
+    const headHostingError = hostingErrorFor(headRes)
+    if (headHostingError) return { ...empty, httpStatus, responseTimeMs, errorMessage: headHostingError }
     let wwwAuthenticate = headRes.headers.get('www-authenticate')
     let paymentRequired = headRes.headers.get('payment-required')
 
@@ -350,6 +365,8 @@ export async function performHttpCheck(url, httpMethod = 'GET', probeBody = '{}'
       responseTimeMs = Date.now() - startGet
       wwwAuthenticate = getRes.headers.get('www-authenticate')
       paymentRequired = getRes.headers.get('payment-required')
+      const getHostingError = hostingErrorFor(getRes)
+      if (getHostingError) return { ...empty, httpStatus, responseTimeMs, errorMessage: getHostingError }
 
       // Capture response body for V1 x402 parsing (limit 64KB)
       if (httpStatus === 402 && !paymentRequired) {
@@ -638,7 +655,7 @@ async function buildProtocolFields(protocol, detection, result, service) {
   let x402AssetKnown = null
   let l402Format = null
 
-  if (protocol === 'x402' && result.httpStatus === 402) {
+  if (protocol === 'x402' && result.httpStatus === 402 && !result.errorMessage) {
     const currentPaymentValid = service.x402_payment_valid
     if (currentPaymentValid != null && !result.paymentRequired) {
       x402PaymentValid = currentPaymentValid
@@ -699,6 +716,9 @@ async function buildProtocolFields(protocol, detection, result, service) {
         x402PaymentValid = 0
       }
     }
+  } else if (protocol === 'x402' && result.errorMessage?.startsWith('hosting disabled')) {
+    // the 402 came from the host, not from an x402 paywall
+    x402PaymentValid = 0
   }
 
   // Gap 1: x402 endpoints that don't return 402 should get payment_valid=0, not NULL
