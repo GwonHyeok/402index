@@ -8,7 +8,7 @@ import { describe, it, beforeEach, afterEach, mock } from 'node:test'
 import assert from 'node:assert/strict'
 import dns from 'dns'
 import db from '../src/db.js'
-import { checkService, resolveProbeBody, runHealthChecks, hostingErrorFor } from '../src/health/checker.js'
+import { checkService, persistHealthResult, resolveProbeBody, runHealthChecks, hostingErrorFor } from '../src/health/checker.js'
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
@@ -259,24 +259,48 @@ describe('L402/MPP POST auto-detection regression guards', () => {
   })
 })
 
-// ─── Raw HTTP status at the insert site (#309 / #313) ───────────────────────
+// ─── HTTP 406 persistence & raw HTTP status at failed insert site (#309 / #313) ─
 
-describe('a health_checks write that fails names the raw HTTP status', () => {
-  it('406 → not_acceptable, which the CHECK enum rejects: the log line carries http=406 and the service id', async () => {
+describe('HTTP 406 persistence and failed health_checks write diagnostics', () => {
+  it('406 → not_acceptable persists cleanly in health_checks without a CHECK error', async () => {
     const svc = insertTestService({ protocol: 'L402' })
     globalThis.fetch = async () => mockResponse(406, {})
     const logged = []
-    const warn = mock.method(console, 'warn', (...a) => { logged.push(a.join(' ')) })
     const errorLog = mock.method(console, 'error', (...a) => { logged.push(a.join(' ')) })
     try {
-      await checkService({ ...svc, latency_p50_ms: null, consecutive_failures: 0, x402_payment_valid: null }).catch(() => {})
+      const result = await checkService({ ...svc, latency_p50_ms: null, consecutive_failures: 0, x402_payment_valid: null })
+      assert.equal(result.healthStatus, 'degraded')
     } finally {
-      warn.mock.restore()
       errorLog.mock.restore()
     }
-    const line = logged.find(l => l.includes(svc.id) && l.includes('http=406'))
-    assert.ok(line, `expected a log line naming ${svc.id} and http=406, got: ${JSON.stringify(logged)}`)
-    assert.match(line, /status=not_acceptable/)
+    assert.equal(logged.filter(l => l.includes('could not store check')).length, 0)
+    const row = db.prepare('SELECT status, http_status FROM health_checks WHERE service_id = ? ORDER BY id DESC LIMIT 1').get(svc.id)
+    assert.equal(row.status, 'not_acceptable')
+    assert.equal(row.http_status, 406)
+  })
+
+  it('a health_checks CHECK failure logs the service id, status, and raw http code', () => {
+    const svc = insertTestService({ protocol: 'L402' })
+    const logged = []
+    const errorLog = mock.method(console, 'error', (...a) => { logged.push(a.join(' ')) })
+    try {
+      assert.throws(() => persistHealthResult(svc.id, {
+        checkStatus: 'bogus_status',
+        healthStatus: 'degraded',
+        httpStatus: 418,
+        responseTimeMs: 42,
+        errorMessage: null,
+        consecutiveFailures: 0,
+        consecutiveLatencySpikes: 0,
+        historicalP50: null,
+        registeredAt: '2026-01-01 00:00:00',
+      }))
+    } finally {
+      errorLog.mock.restore()
+    }
+    const line = logged.find(l => l.includes(svc.id) && l.includes('http=418'))
+    assert.ok(line, `expected a log line naming ${svc.id} and http=418, got: ${JSON.stringify(logged)}`)
+    assert.match(line, /status=bogus_status/)
   })
 })
 
