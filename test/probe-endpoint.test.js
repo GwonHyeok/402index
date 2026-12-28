@@ -171,6 +171,28 @@ describe('probeEndpoint — core fetch', () => {
     assert.equal(capturedOpts.body, '{"test":1}')
   })
 
+  it('sends a fresh Idempotency-Key on every POST probe and omits it on GET/HEAD', async () => {
+    const seen = []
+    globalThis.fetch = async (_url, opts) => {
+      seen.push({ method: opts?.method, key: opts?.headers?.['Idempotency-Key'] })
+      return mockResponse(402, { 'www-authenticate': VALID_MPP_WWW_AUTH })
+    }
+
+    await probeEndpoint('https://example.com/api', { method: 'GET' })
+    await probeEndpoint('https://example.com/api', { method: 'POST', body: '{}' })
+    await probeEndpoint('https://example.com/api', { method: 'POST', body: '{}' })
+
+    const headOrGet = seen.filter(s => s.method !== 'POST')
+    const posts = seen.filter(s => s.method === 'POST')
+    assert.ok(headOrGet.length >= 1)
+    for (const req of headOrGet) assert.equal(req.key, undefined)
+    assert.equal(posts.length, 2)
+    for (const req of posts) {
+      assert.match(req.key, /^[a-zA-Z0-9_-]{24,100}$/)
+    }
+    assert.notEqual(posts[0].key, posts[1].key, 'each POST probe must send a fresh Idempotency-Key')
+  })
+
   it('uses 8s timeout by default', async () => {
     let capturedSignal
     globalThis.fetch = async (url, opts) => {

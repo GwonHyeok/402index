@@ -397,4 +397,11 @@ describe('formatProbeSteps — POST method display', () => {
     const step = formatProbeSteps.mppValidation(true, { method: 'tempo', intent: 'charge', request })
     assert.ok(step.message.includes('$0.2000'), 'should decode and format price')
   })
+
+  it('formats Stripe MPP USD price using 2 decimals when methodDetails.decimals is omitted', () => {
+    const payload = { amount: '100', currency: 'usd' }
+    const request = Buffer.from(JSON.stringify(payload)).toString('base64url')
+    const step = formatProbeSteps.mppValidation(true, { method: 'stripe', intent: 'charge', request })
+    assert.ok(step.message.includes('$1.0000'), `expected $1.0000, got: ${step.message}`)
+  })
 })
