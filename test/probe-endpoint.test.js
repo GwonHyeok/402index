@@ -245,6 +245,40 @@ describe('probeEndpoint — core fetch', () => {
     await probeEndpoint('https://example.com/api')
     assert.equal(capturedHeaders['ngrok-skip-browser-warning'], 'true')
   })
+
+  it('treats HTTP 402 with x-vercel-error as a hosting error instead of a live paywall', async () => {
+    globalThis.fetch = async () => mockResponse(402, {
+      'x-vercel-error': 'DEPLOYMENT_DISABLED',
+    })
+
+    const result = await probeEndpoint('https://disabled.vercel.app/api')
+    assert.equal(result.httpStatus, 402)
+    assert.equal(result.errorMessage, 'hosting disabled (x-vercel-error: DEPLOYMENT_DISABLED)')
+    assert.equal(result.detection.length, 0)
+  })
+
+  it('treats POST HTTP 402 with x-vercel-error as a hosting error', async () => {
+    globalThis.fetch = async () => mockResponse(402, {
+      'x-vercel-error': 'DEPLOYMENT_DISABLED',
+    })
+
+    const result = await probeEndpoint('https://disabled.vercel.app/api', { method: 'POST' })
+    assert.equal(result.httpStatus, 402)
+    assert.equal(result.errorMessage, 'hosting disabled (x-vercel-error: DEPLOYMENT_DISABLED)')
+    assert.equal(result.detection.length, 0)
+  })
+
+  it('does not flag a normal 402 x402 response without x-vercel-error', async () => {
+    globalThis.fetch = async () => mockResponse(402, {
+      'payment-required': VALID_X402_HEADER,
+    })
+
+    const result = await probeEndpoint('https://live.vercel.app/api')
+    assert.equal(result.httpStatus, 402)
+    assert.equal(result.errorMessage, null)
+    assert.equal(result.detection[0].protocol, 'x402')
+    assert.equal(result.detection[0].valid, true)
+  })
 })
 
 // ═══════════════════════════════════════════════════════════════════════════

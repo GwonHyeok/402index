@@ -8,7 +8,7 @@ import { describe, it, beforeEach, afterEach, mock } from 'node:test'
 import assert from 'node:assert/strict'
 import dns from 'dns'
 import db from '../src/db.js'
-import { checkService, resolveProbeBody, runHealthChecks } from '../src/health/checker.js'
+import { checkService, resolveProbeBody, runHealthChecks, hostingErrorFor } from '../src/health/checker.js'
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
@@ -408,5 +408,50 @@ describe('health checker probe_body resolution and mid-sweep refresh', () => {
     })
 
     assert.equal(seen.get(s2.id), freshBody, 'sweep worker must read updated probe_body instead of stale sweep-start snapshot')
+  })
+})
+
+describe('Vercel DEPLOYMENT_DISABLED 402 handling (#425 / #428)', () => {
+  it('hostingErrorFor flags 402 with x-vercel-error and ignores normal 402 or non-402', () => {
+    assert.equal(
+      hostingErrorFor(mockResponse(402, { 'x-vercel-error': 'DEPLOYMENT_DISABLED' })),
+      'hosting disabled (x-vercel-error: DEPLOYMENT_DISABLED)',
+    )
+    assert.equal(hostingErrorFor(mockResponse(402, {})), null)
+    assert.equal(hostingErrorFor(mockResponse(500, { 'x-vercel-error': 'FUNCTION_INVOCATION_FAILED' })), null)
+  })
+
+  it('checkService fails a 402 with x-vercel-error, clears x402_payment_valid, and marks down on 3rd failure', async () => {
+    const svc = insertTestService({ protocol: 'x402' })
+    db.prepare('UPDATE services SET x402_payment_valid = 1, health_status = ? WHERE id = ?').run('healthy', svc.id)
+
+    globalThis.fetch = async () => mockResponse(402, { 'x-vercel-error': 'DEPLOYMENT_DISABLED' })
+
+    const first = await checkService({
+      ...svc,
+      latency_p50_ms: 120,
+      consecutive_failures: 0,
+      x402_payment_valid: 1,
+    })
+    assert.equal(first.healthStatus, 'unknown')
+    const afterFirst = getService(svc.id)
+    assert.equal(afterFirst.consecutive_failures, 1)
+    assert.equal(afterFirst.x402_payment_valid, 0, 'stale x402_payment_valid=1 must be cleared on hosting-disabled 402')
+
+    const latestCheck = db.prepare('SELECT status, http_status, error_message FROM health_checks WHERE service_id = ? ORDER BY id DESC LIMIT 1').get(svc.id)
+    assert.equal(latestCheck.status, 'error')
+    assert.equal(latestCheck.http_status, 402)
+    assert.equal(latestCheck.error_message, 'hosting disabled (x-vercel-error: DEPLOYMENT_DISABLED)')
+
+    // 3rd consecutive failure transitions to down
+    const svc3 = insertTestService({ protocol: 'x402' })
+    const third = await checkService({
+      ...svc3,
+      latency_p50_ms: 120,
+      consecutive_failures: 2,
+      x402_payment_valid: 1,
+    })
+    assert.equal(third.healthStatus, 'down')
+    assert.equal(getService(svc3.id).x402_payment_valid, 0)
   })
 })
