@@ -133,7 +133,7 @@ export const formatProbeSteps = {
       if (details.request) {
         const decoded = decodeMppRequest(details.request)
         if (decoded?.amount) {
-          const decimals = decoded.methodDetails?.decimals || 6
+          const decimals = decoded.methodDetails?.decimals ?? (decoded.currency?.toLowerCase() === 'usd' ? 2 : 6)
           parts.push(`$${(parseFloat(decoded.amount) / Math.pow(10, decimals)).toFixed(4)}`)
         }
       }

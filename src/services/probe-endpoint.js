@@ -4,6 +4,7 @@
  * protocol detection, and optional POST fallback.
  */
 
+import { randomUUID } from 'node:crypto'
 import net from 'node:net'
 import { isBlockedScheme, resolveAndCheck, hostingErrorFor } from '../health/checker.js'
 import { detectProtocol } from './detect-protocol.js'
@@ -254,7 +255,13 @@ async function doFetch(url, method, body, timeoutMs) {
     const start = Date.now()
     const res = await fetch(url, {
       method: 'POST',
-      headers: { ...baseHeaders, 'Content-Type': 'application/json' },
+      headers: {
+        ...baseHeaders,
+        'Content-Type': 'application/json',
+        // Fresh per-attempt idempotency key for unpaid POST probes (required by Stripe-backed
+        // MPP endpoints that enforce Idempotency-Key before returning HTTP 402).
+        'Idempotency-Key': `402index-probe-${randomUUID()}`,
+      },
       body,
       signal: AbortSignal.timeout(timeoutMs),
       redirect: 'manual',
