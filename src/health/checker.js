@@ -152,6 +152,64 @@ export function resolveProbeUrl(url, inputSchema) {
   }
 }
 
+/**
+ * Resolve the JSON request body for a POST health-check probe.
+ * Priority:
+ *   1. Explicit `probe_body` stored on the service row (e.g. from self-registration).
+ *   2. Example JSON payload from `input_schema.body` (e.g. Bazaar v2 `extensions.bazaar.info.input`),
+ *      when `bodyType` is absent or JSON and `body` is a non-empty example (not a JSON Schema).
+ *   3. Default `'{}'`.
+ *
+ * @param {string|null|undefined} probeBody
+ * @param {string|object|null|undefined} inputSchema
+ * @returns {string}
+ */
+export function resolveProbeBody(probeBody, inputSchema) {
+  if (typeof probeBody === 'string' && probeBody.trim() !== '') {
+    return probeBody
+  }
+
+  if (inputSchema) {
+    let parsed
+    try {
+      parsed = typeof inputSchema === 'string' ? JSON.parse(inputSchema) : inputSchema
+    } catch {
+      parsed = null
+    }
+    if (parsed && typeof parsed === 'object') {
+      const bodyType = typeof parsed.bodyType === 'string' ? parsed.bodyType.toLowerCase() : null
+      const isJsonBodyType = !bodyType || bodyType === 'json' || bodyType === 'application/json'
+      const exampleBody = parsed.body
+      if (isJsonBodyType && exampleBody != null) {
+        if (typeof exampleBody === 'string') {
+          const trimmed = exampleBody.trim()
+          if (trimmed !== '') {
+            try {
+              JSON.parse(trimmed)
+              return trimmed
+            } catch {
+              // Not valid JSON string — fall through to default
+            }
+          }
+        } else if (typeof exampleBody === 'object') {
+          const isJsonSchema = !Array.isArray(exampleBody) && (
+            '$schema' in exampleBody ||
+            (typeof exampleBody.type === 'string' && exampleBody.properties && typeof exampleBody.properties === 'object')
+          )
+          const isNonEmpty = Array.isArray(exampleBody)
+            ? exampleBody.length > 0
+            : Object.keys(exampleBody).length > 0
+          if (!isJsonSchema && isNonEmpty) {
+            return JSON.stringify(exampleBody)
+          }
+        }
+      }
+    }
+  }
+
+  return '{}'
+}
+
 const insertHealthCheck = () => stmt('insertHealthCheck', `
   INSERT INTO health_checks (service_id, status, response_time_ms, http_status, error_message)
   VALUES (@service_id, @status, @response_time_ms, @http_status, @error_message)
@@ -226,6 +284,17 @@ function calculateP50(serviceId) {
 }
 
 /**
+ * A disabled Vercel deployment answers every path with Vercel's own HTTP 402 and
+ * `x-vercel-error: DEPLOYMENT_DISABLED` (no payment terms). Treat that as a failed
+ * check, not as an active paywall. Returns an error message or null.
+ */
+export function hostingErrorFor(res) {
+  const vercelError = res?.headers?.get?.('x-vercel-error')
+  if (res?.status === 402 && vercelError) return `hosting disabled (x-vercel-error: ${vercelError})`
+  return null
+}
+
+/**
  * Perform the HTTP check.
  * For GET (default): HEAD → fallback GET.
  * For POST: sends POST with empty JSON body (L402 middleware fires before body validation).
@@ -257,6 +326,8 @@ export async function performHttpCheck(url, httpMethod = 'GET', probeBody = '{}'
         signal: AbortSignal.timeout(TIMEOUT_MS),
         redirect: 'manual',
       })
+      const postHostingError = hostingErrorFor(postRes)
+      if (postHostingError) return { ...empty, httpStatus: postRes.status, responseTimeMs: Date.now() - startPost, errorMessage: postHostingError }
       return {
         httpStatus: postRes.status,
         responseTimeMs: Date.now() - startPost,
@@ -276,6 +347,8 @@ export async function performHttpCheck(url, httpMethod = 'GET', probeBody = '{}'
     })
     let httpStatus = headRes.status
     let responseTimeMs = Date.now() - startHead
+    const headHostingError = hostingErrorFor(headRes)
+    if (headHostingError) return { ...empty, httpStatus, responseTimeMs, errorMessage: headHostingError }
     let wwwAuthenticate = headRes.headers.get('www-authenticate')
     let paymentRequired = headRes.headers.get('payment-required')
 
@@ -292,6 +365,8 @@ export async function performHttpCheck(url, httpMethod = 'GET', probeBody = '{}'
       responseTimeMs = Date.now() - startGet
       wwwAuthenticate = getRes.headers.get('www-authenticate')
       paymentRequired = getRes.headers.get('payment-required')
+      const getHostingError = hostingErrorFor(getRes)
+      if (getHostingError) return { ...empty, httpStatus, responseTimeMs, errorMessage: getHostingError }
 
       // Capture response body for V1 x402 parsing (limit 64KB)
       if (httpStatus === 402 && !paymentRequired) {
@@ -580,7 +655,7 @@ async function buildProtocolFields(protocol, detection, result, service) {
   let x402AssetKnown = null
   let l402Format = null
 
-  if (protocol === 'x402' && result.httpStatus === 402) {
+  if (protocol === 'x402' && result.httpStatus === 402 && !result.errorMessage) {
     const currentPaymentValid = service.x402_payment_valid
     if (currentPaymentValid != null && !result.paymentRequired) {
       x402PaymentValid = currentPaymentValid
@@ -641,6 +716,9 @@ async function buildProtocolFields(protocol, detection, result, service) {
         x402PaymentValid = 0
       }
     }
+  } else if (protocol === 'x402' && result.errorMessage?.startsWith('hosting disabled')) {
+    // the 402 came from the host, not from an x402 paywall
+    x402PaymentValid = 0
   }
 
   // Gap 1: x402 endpoints that don't return 402 should get payment_valid=0, not NULL
@@ -726,6 +804,10 @@ export function detectProtocolChanges(url, serviceId, protocol, allDetections, h
 
 const getSiblings = () => stmt('getSiblings', "SELECT id, url, protocol, http_method, probe_body, latency_p50_ms, consecutive_failures, consecutive_latency_spikes, registered_at, x402_payment_valid, probe_status FROM services WHERE url = ? AND id != ? AND (status = 'active' OR status IS NULL) AND (provider_deleted = 0 OR provider_deleted IS NULL)")
 
+const getFreshProbeConfig = () => stmt('getFreshProbeConfig',
+  'SELECT http_method, probe_body, input_schema FROM services WHERE id = ?'
+)
+
 /**
  * Sweep order: self-registered and domain-verified rows first (providers who came to us), then
  * the longest-unchecked (never-checked first). Within that order, rows are dealt round-robin by
@@ -774,10 +856,11 @@ export async function checkService(service) {
   await waitForHost(getHostname(url))
 
   const probeUrl = resolveProbeUrl(url, service.input_schema)
+  const probeBody = resolveProbeBody(probe_body, service.input_schema)
   const result = await probeEndpoint(probeUrl, {
     protocol,
     method: http_method || 'GET',
-    body: probe_body || '{}',
+    body: probeBody,
     followRedirects: true,
     postFallback: (!http_method || http_method === 'GET'),
   })
@@ -865,7 +948,7 @@ export async function checkService(service) {
         errorMessage: result.errorMessage,
         historicalP50: sibling.latency_p50_ms,
         registeredAt: sibling.registered_at,
-        x402PaymentValid: null,
+        x402PaymentValid: sibling.protocol === 'x402' && result.errorMessage?.startsWith('hosting disabled') ? 0 : null,
         x402FacilitatorReachable: null,
         x402AssetKnown: null,
         l402Compliant: null,
@@ -1079,10 +1162,14 @@ export async function runHealthChecks({ checkDisk = checkDiskSpace, evaluate = e
   await Promise.all(Array.from({ length: Math.min(concurrency, services.length) }, async () => {
     while (next < services.length && Date.now() - startTime < budgetMs) {
       const service = services[next++]
+      // Re-read mutable probe config right before probing so a re-registration or PATCH
+      // that landed while this sweep was in-flight is not probed with a stale snapshot.
+      const fresh = getFreshProbeConfig().get(service.id)
+      const target = fresh ? { ...service, ...fresh } : service
       try {
-        tally(service, { status: 'fulfilled', value: await check(service) })
+        tally(target, { status: 'fulfilled', value: await check(target) })
       } catch (reason) {
-        tally(service, { status: 'rejected', reason })
+        tally(target, { status: 'rejected', reason })
       }
     }
   }))
