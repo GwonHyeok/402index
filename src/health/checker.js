@@ -948,7 +948,7 @@ export async function checkService(service) {
         errorMessage: result.errorMessage,
         historicalP50: sibling.latency_p50_ms,
         registeredAt: sibling.registered_at,
-        x402PaymentValid: null,
+        x402PaymentValid: sibling.protocol === 'x402' && result.errorMessage?.startsWith('hosting disabled') ? 0 : null,
         x402FacilitatorReachable: null,
         x402AssetKnown: null,
         l402Compliant: null,
